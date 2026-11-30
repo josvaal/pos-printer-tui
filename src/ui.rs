@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Tab};
+use crate::app::{ActiveModal, App, Tab};
 
 pub fn render(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -23,12 +23,26 @@ pub fn render(f: &mut Frame, app: &App) {
         Tab::UsbPorts => render_usb_tab(f, app, chunks[1]),
         Tab::SystemLog => render_system_tab(f, app, chunks[1]),
         Tab::Setup => render_setup_tab(f, app, chunks[1]),
+        Tab::Network => render_network_tab(f, app, chunks[1]),
     }
 
     render_footer(f, app, chunks[2]);
 
-    if app.port_modal_open {
-        render_port_modal(f, app);
+    match &app.modal {
+        ActiveModal::None => {}
+        ActiveModal::SelectPort => render_port_modal(f, app),
+        ActiveModal::ManualIpInput {
+            ip_input,
+            port_input,
+            editing_port,
+        } => render_manual_ip_modal(f, ip_input, port_input, *editing_port),
+        ActiveModal::CreateNetPrinter {
+            ip,
+            port,
+            name_input,
+            driver_idx,
+            focus_driver,
+        } => render_create_net_printer_modal(f, app, ip, *port, name_input, *driver_idx, *focus_driver),
     }
 }
 
@@ -38,12 +52,14 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         " [2] USB y Puertos ",
         " [3] Sistema y Registro ",
         " [4] Config. Inicial ",
+        " [5] Red / Ethernet ",
     ];
     let selected = match app.tab {
         Tab::Printers => 0,
         Tab::UsbPorts => 1,
         Tab::SystemLog => 2,
         Tab::Setup => 3,
+        Tab::Network => 4,
     };
 
     let admin_badge = if app.system.is_admin {
@@ -249,6 +265,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         Tab::UsbPorts => "Tab: Pestaña | ↑↓: Mover | d: Borrar huérfano | u: Optimizar USB | r: Refrescar | q: Salir",
         Tab::SystemLog => "Tab: Pestaña | s: Reiniciar Spooler | u: Optimizar USB | r: Refrescar | q: Salir",
         Tab::Setup => "Tab: Pestaña | ↑↓: Elegir paso | Enter: Ejecutar paso | r: Refrescar | q: Salir",
+        Tab::Network => "Tab: Pestaña | e: Escanear LAN | i: IP manual | t: Ticket RAW | w: Web UI | m: Migrar | n: Nueva",
     };
 
     let footer = Paragraph::new(vec![
@@ -313,6 +330,185 @@ fn render_setup_tab(f: &mut Frame, app: &App, area: Rect) {
         .block(Block::default().borders(Borders::ALL).title(" Guía Rápida "))
         .wrap(Wrap { trim: false });
     f.render_widget(guide, cols[1]);
+}
+
+fn render_network_tab(f: &mut Frame, app: &App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(area);
+
+    let subnets_label = if app.local_subnets.is_empty() {
+        " Ticketeras en Red (presiona 'e' para escanear) ".to_string()
+    } else {
+        format!(" Ticketeras en Red ({}) ", app.local_subnets.join(", "))
+    };
+
+    let items: Vec<ListItem> = if app.discovered_net.is_empty() {
+        vec![
+            ListItem::new("No hay ticketeras escaneadas aún."),
+            ListItem::new("Presiona [e] para escanear puerto 9100 o [i] para IP manual."),
+        ]
+    } else {
+        app.discovered_net
+            .iter()
+            .map(|d| {
+                let web_tag = if d.has_web_ui { " [Web UI]" } else { "" };
+                let src_tag = if d.manual {
+                    "manual".to_string()
+                } else {
+                    format!("{} ms", d.latency_ms)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled("● ", Style::default().fg(Color::Green)),
+                    Span::styled(format!("{}:{}", d.ip, d.port), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("  ({}){}", src_tag, web_tag), Style::default().fg(Color::DarkGray)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(subnets_label))
+        .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+
+    let mut state = ListState::default();
+    if !app.discovered_net.is_empty() {
+        state.select(Some(app.selected_net));
+    }
+    f.render_stateful_widget(list, cols[0], &mut state);
+
+    let mut lines = Vec::new();
+    if let Some(d) = app.discovered_net.get(app.selected_net) {
+        lines.push(Line::from(vec![
+            Span::styled("IP seleccionada: ", Style::default().fg(Color::Cyan)),
+            Span::styled(format!("{}:{}", d.ip, d.port), Style::default().add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Puerto Windows:  ", Style::default().fg(Color::Cyan)),
+            Span::raw(crate::windows::network::format_tcp_port_name(&d.ip, d.port)),
+        ]));
+    } else {
+        lines.push(Line::from("Escanea la red [e] o ingresa una IP fija [i]."));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Acciones Ethernet / IP Fija:", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))));
+    lines.push(Line::from("  [e] Escanear subred LAN (puerto 9100)"));
+    lines.push(Line::from("  [i] Ingresar IP fija manualmente"));
+    lines.push(Line::from("  [t] Imprimir ticket RAW directo por red (sin driver)"));
+    lines.push(Line::from("  [w] Abrir Web UI de la ticketera (fijar IP estática)"));
+    lines.push(Line::from("  [m] Migrar impresora actual a esta IP (sin SNMP)"));
+    lines.push(Line::from("  [n] Crear nueva impresora de red en Windows"));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Tip:", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))));
+    lines.push(Line::from("  Para saber la IP de fábrica: apaga la POS-80, mantén"));
+    lines.push(Line::from("  presionado FEED y enciéndela para imprimir Self-Test."));
+
+    let detail = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(" Configuración Ethernet e IP Fija "))
+        .wrap(Wrap { trim: false });
+    f.render_widget(detail, cols[1]);
+}
+
+fn render_manual_ip_modal(f: &mut Frame, ip_input: &str, port_input: &str, editing_port: bool) {
+    let area = centered_rect(50, 32, f.area());
+    f.render_widget(Clear, area);
+
+    let ip_style = if !editing_port {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    let port_style = if editing_port {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+
+    let lines = vec![
+        Line::from("Ingresa la IP fija de tu ticketera Ethernet:"),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  IPv4:   "),
+            Span::styled(format!("[ {} ]", ip_input), ip_style),
+        ]),
+        Line::from(vec![
+            Span::raw("  Puerto: "),
+            Span::styled(format!("[ {} ]", port_input), port_style),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("Tab: Cambiar campo | Enter: Agregar | Esc: Cancelar", Style::default().fg(Color::DarkGray))),
+    ];
+
+    let modal = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Ingresar IP Fija Manual ")
+            .style(Style::default().bg(Color::Black)),
+    );
+    f.render_widget(modal, area);
+}
+
+fn render_create_net_printer_modal(
+    f: &mut Frame,
+    app: &App,
+    ip: &str,
+    port: u16,
+    name_input: &str,
+    driver_idx: usize,
+    focus_driver: bool,
+) {
+    let area = centered_rect(60, 55, f.area());
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Nueva Impresora en {}:{} (Sin SNMP) ", ip, port))
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Min(5), Constraint::Length(2)])
+        .split(inner);
+
+    let name_style = if !focus_driver {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+
+    let top = Paragraph::new(vec![
+        Line::from(vec![
+            Span::raw("Nombre: "),
+            Span::styled(format!("[ {} ]", name_input), name_style),
+        ]),
+        Line::from(Span::styled("Driver (Tab para cambiar foco, ↑↓ para elegir):", Style::default().fg(Color::Yellow))),
+    ]);
+    f.render_widget(top, rows[0]);
+
+    let drv_items: Vec<ListItem> = if app.installed_drivers.is_empty() {
+        vec![ListItem::new("No se encontraron drivers instalados.")]
+    } else {
+        app.installed_drivers.iter().map(|d| ListItem::new(d.as_str())).collect()
+    };
+    let drv_list = List::new(drv_items)
+        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+    let mut state = ListState::default();
+    if !app.installed_drivers.is_empty() {
+        state.select(Some(driver_idx));
+    }
+    f.render_stateful_widget(drv_list, rows[1], &mut state);
+
+    let hint = Paragraph::new(Span::styled(
+        "Tab: Nombre/Driver | Enter: Crear impresora | Esc: Cancelar",
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(hint, rows[2]);
 }
 
 fn render_port_modal(f: &mut Frame, app: &App) {

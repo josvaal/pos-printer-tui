@@ -3,10 +3,11 @@ use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::windows::network::DiscoveredPrinter;
 use crate::windows::printers::PrinterInfo;
 use crate::windows::system::SystemStatus;
 use crate::windows::usb::{PortInfo, UsbDeviceInfo};
-use crate::windows::{escpos, installer, printers, system, usb};
+use crate::windows::{escpos, installer, network, printers, system, usb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -14,6 +15,7 @@ pub enum Tab {
     UsbPorts,
     SystemLog,
     Setup,
+    Network,
 }
 
 impl Tab {
@@ -22,9 +24,28 @@ impl Tab {
             Tab::Printers => Tab::UsbPorts,
             Tab::UsbPorts => Tab::SystemLog,
             Tab::SystemLog => Tab::Setup,
-            Tab::Setup => Tab::Printers,
+            Tab::Setup => Tab::Network,
+            Tab::Network => Tab::Printers,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    None,
+    SelectPort,
+    ManualIpInput {
+        ip_input: String,
+        port_input: String,
+        editing_port: bool,
+    },
+    CreateNetPrinter {
+        ip: String,
+        port: u16,
+        name_input: String,
+        driver_idx: usize,
+        focus_driver: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +53,7 @@ pub struct Snapshot {
     pub printers: Vec<PrinterInfo>,
     pub ports: Vec<PortInfo>,
     pub usb_devices: Vec<UsbDeviceInfo>,
+    pub installed_drivers: Vec<String>,
     pub system: SystemStatus,
 }
 
@@ -47,10 +69,16 @@ pub enum WorkerCmd {
     ApplyUsbFixes,
     RestartSpooler,
     LaunchInstaller,
+    ScanLan,
+    TestNetTicket(String, u16),
+    OpenWebUi(String),
+    MigratePrinterToIp(String, String, u16),
+    CreateNetPrinter(String, String, String, u16),
 }
 
 pub enum WorkerEvent {
     Refreshed(Result<Snapshot, String>),
+    LanScanned(Result<(Vec<String>, Vec<DiscoveredPrinter>), String>),
     ActionResult(Result<Vec<String>, String>),
 }
 
@@ -59,12 +87,16 @@ pub struct App {
     pub printers: Vec<PrinterInfo>,
     pub ports: Vec<PortInfo>,
     pub usb_devices: Vec<UsbDeviceInfo>,
+    pub installed_drivers: Vec<String>,
+    pub local_subnets: Vec<String>,
+    pub discovered_net: Vec<DiscoveredPrinter>,
     pub system: SystemStatus,
     pub selected_printer: usize,
     pub selected_port: usize,
+    pub selected_net: usize,
     pub setup_step: usize,
     pub setup_done: [bool; 4],
-    pub port_modal_open: bool,
+    pub modal: ActiveModal,
     pub modal_port_idx: usize,
     pub busy: bool,
     pub status_msg: String,
@@ -86,15 +118,19 @@ impl App {
             printers: Vec::new(),
             ports: Vec::new(),
             usb_devices: Vec::new(),
+            installed_drivers: Vec::new(),
+            local_subnets: Vec::new(),
+            discovered_net: Vec::new(),
             system: SystemStatus {
                 is_admin: system::is_elevated(),
                 ..Default::default()
             },
             selected_printer: 0,
             selected_port: 0,
+            selected_net: 0,
             setup_step: 0,
             setup_done: [false; 4],
-            port_modal_open: false,
+            modal: ActiveModal::None,
             modal_port_idx: 0,
             busy: true,
             status_msg: "Cargando impresoras y puertos USB...".to_string(),
@@ -115,6 +151,7 @@ impl App {
                     self.printers = snap.printers;
                     self.ports = snap.ports;
                     self.usb_devices = snap.usb_devices;
+                    self.installed_drivers = snap.installed_drivers;
                     self.system = snap.system;
                     if self.selected_printer >= self.printers.len() && !self.printers.is_empty() {
                         self.selected_printer = self.printers.len() - 1;
@@ -127,6 +164,29 @@ impl App {
                         self.printers.len(),
                         self.ports.len()
                     );
+                }
+                WorkerEvent::LanScanned(Ok((subnets, found))) => {
+                    self.local_subnets = subnets;
+                    let manual_items: Vec<DiscoveredPrinter> = self
+                        .discovered_net
+                        .iter()
+                        .filter(|d| d.manual && !found.iter().any(|f| f.ip == d.ip && f.port == d.port))
+                        .cloned()
+                        .collect();
+                    self.discovered_net = found;
+                    self.discovered_net.extend(manual_items);
+                    if self.selected_net >= self.discovered_net.len() && !self.discovered_net.is_empty() {
+                        self.selected_net = self.discovered_net.len() - 1;
+                    }
+                    self.status_msg = format!(
+                        "Escaneo LAN completo: {} ticketera(s) en puerto 9100.",
+                        self.discovered_net.len()
+                    );
+                    self.push_log(&self.status_msg.clone());
+                }
+                WorkerEvent::LanScanned(Err(e)) => {
+                    self.status_msg = format!("Error en escaneo LAN: {}", e);
+                    self.push_log(&self.status_msg.clone());
                 }
                 WorkerEvent::Refreshed(Err(e)) => {
                     self.status_msg = format!("Error al actualizar: {}", e);
@@ -171,7 +231,7 @@ impl App {
             return;
         }
 
-        if self.port_modal_open {
+        if self.modal != ActiveModal::None {
             self.handle_modal_key(key);
             return;
         }
@@ -183,6 +243,7 @@ impl App {
             KeyCode::Char('2') => self.tab = Tab::UsbPorts,
             KeyCode::Char('3') => self.tab = Tab::SystemLog,
             KeyCode::Char('4') => self.tab = Tab::Setup,
+            KeyCode::Char('5') => self.tab = Tab::Network,
             KeyCode::Char('r') => self.send_cmd(WorkerCmd::RefreshAll, "Actualizando estado..."),
             KeyCode::Char('a') => {
                 if !self.system.is_admin {
@@ -202,30 +263,130 @@ impl App {
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.port_modal_open = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.modal_port_idx > 0 {
-                    self.modal_port_idx -= 1;
+        match &mut self.modal {
+            ActiveModal::None => {}
+            ActiveModal::SelectPort => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.modal = ActiveModal::None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.modal_port_idx > 0 {
+                        self.modal_port_idx -= 1;
+                    }
                 }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.modal_port_idx + 1 < self.ports.len() {
-                    self.modal_port_idx += 1;
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.modal_port_idx + 1 < self.ports.len() {
+                        self.modal_port_idx += 1;
+                    }
                 }
-            }
-            KeyCode::Enter => {
-                if let (Some(printer), Some(port)) =
-                    (self.current_printer().cloned(), self.ports.get(self.modal_port_idx).cloned())
-                {
-                    self.port_modal_open = false;
-                    self.send_cmd(
-                        WorkerCmd::SetPort(printer.name.clone(), port.name.clone()),
-                        &format!("Cambiando puerto de '{}' a {}...", printer.name, port.name),
-                    );
+                KeyCode::Enter => {
+                    if let (Some(printer), Some(port)) =
+                        (self.current_printer().cloned(), self.ports.get(self.modal_port_idx).cloned())
+                    {
+                        self.modal = ActiveModal::None;
+                        self.send_cmd(
+                            WorkerCmd::SetPort(printer.name.clone(), port.name.clone()),
+                            &format!("Cambiando puerto de '{}' a {}...", printer.name, port.name),
+                        );
+                    }
                 }
-            }
-            _ => {}
+                _ => {}
+            },
+            ActiveModal::ManualIpInput {
+                ip_input,
+                port_input,
+                editing_port,
+            } => match key.code {
+                KeyCode::Esc => self.modal = ActiveModal::None,
+                KeyCode::Tab => *editing_port = !*editing_port,
+                KeyCode::Backspace => {
+                    if *editing_port {
+                        port_input.pop();
+                    } else {
+                        ip_input.pop();
+                    }
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() || (!*editing_port && c == '.') => {
+                    if *editing_port {
+                        if port_input.len() < 5 {
+                            port_input.push(c);
+                        }
+                    } else if ip_input.len() < 15 {
+                        ip_input.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    let ip_val = ip_input.trim().to_string();
+                    let port_val = port_input.trim().parse::<u16>().unwrap_or(9100);
+                    match network::parse_ipv4(&ip_val) {
+                        Ok(_) => {
+                            if let Some(pos) = self
+                                .discovered_net
+                                .iter()
+                                .position(|d| d.ip == ip_val && d.port == port_val)
+                            {
+                                self.selected_net = pos;
+                            } else {
+                                self.discovered_net.push(DiscoveredPrinter {
+                                    ip: ip_val.clone(),
+                                    port: port_val,
+                                    latency_ms: 0,
+                                    has_web_ui: true,
+                                    manual: true,
+                                });
+                                self.selected_net = self.discovered_net.len() - 1;
+                            }
+                            self.modal = ActiveModal::None;
+                            self.status_msg = format!("IP fija agregada: {}:{}", ip_val, port_val);
+                        }
+                        Err(e) => {
+                            self.status_msg = e;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            ActiveModal::CreateNetPrinter {
+                ip,
+                port,
+                name_input,
+                driver_idx,
+                focus_driver,
+            } => match key.code {
+                KeyCode::Esc => self.modal = ActiveModal::None,
+                KeyCode::Tab => *focus_driver = !*focus_driver,
+                KeyCode::Up if *focus_driver => {
+                    if *driver_idx > 0 {
+                        *driver_idx -= 1;
+                    }
+                }
+                KeyCode::Down if *focus_driver => {
+                    if *driver_idx + 1 < self.installed_drivers.len() {
+                        *driver_idx += 1;
+                    }
+                }
+                KeyCode::Backspace if !*focus_driver => {
+                    name_input.pop();
+                }
+                KeyCode::Char(c) if !*focus_driver => {
+                    if name_input.len() < 40 {
+                        name_input.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    let name = name_input.trim().to_string();
+                    let ip_c = ip.clone();
+                    let port_c = *port;
+                    if let Some(driver) = self.installed_drivers.get(*driver_idx).cloned() {
+                        self.modal = ActiveModal::None;
+                        self.send_cmd(
+                            WorkerCmd::CreateNetPrinter(name.clone(), driver, ip_c.clone(), port_c),
+                            &format!("Creando impresora '{}' en {}:{}...", name, ip_c, port_c),
+                        );
+                    } else {
+                        self.status_msg = "No hay drivers instalados para crear la impresora.".to_string();
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -273,7 +434,7 @@ impl App {
                                 .iter()
                                 .position(|pt| pt.name.eq_ignore_ascii_case(&p.port_name))
                                 .unwrap_or(0);
-                            self.port_modal_open = true;
+                            self.modal = ActiveModal::SelectPort;
                         }
                     }
                     _ => {}
@@ -320,6 +481,64 @@ impl App {
                     self.execute_setup_step();
                 }
             }
+            Tab::Network => match key.code {
+                KeyCode::Char('e') => {
+                    self.send_cmd(WorkerCmd::ScanLan, "Escaneando red LAN en puerto 9100...");
+                }
+                KeyCode::Char('i') => {
+                    self.modal = ActiveModal::ManualIpInput {
+                        ip_input: "192.168.1.".to_string(),
+                        port_input: "9100".to_string(),
+                        editing_port: false,
+                    };
+                }
+                KeyCode::Char('t') => {
+                    if let Some(d) = self.discovered_net.get(self.selected_net).cloned() {
+                        self.send_cmd(
+                            WorkerCmd::TestNetTicket(d.ip.clone(), d.port),
+                            &format!("Enviando ticket RAW TCP a {}:{}...", d.ip, d.port),
+                        );
+                    }
+                }
+                KeyCode::Char('w') => {
+                    if let Some(d) = self.discovered_net.get(self.selected_net).cloned() {
+                        self.send_cmd(
+                            WorkerCmd::OpenWebUi(d.ip.clone()),
+                            &format!("Abriendo Web UI http://{}...", d.ip),
+                        );
+                    }
+                }
+                KeyCode::Char('m') => {
+                    if let (Some(d), Some(p)) = (
+                        self.discovered_net.get(self.selected_net).cloned(),
+                        self.current_printer().cloned(),
+                    ) {
+                        self.send_cmd(
+                            WorkerCmd::MigratePrinterToIp(p.name.clone(), d.ip.clone(), d.port),
+                            &format!("Migrando '{}' a IP {}...", p.name, d.ip),
+                        );
+                    } else {
+                        self.status_msg = "Selecciona una IP y asegúrate de tener una impresora.".to_string();
+                    }
+                }
+                KeyCode::Char('n') => {
+                    if let Some(d) = self.discovered_net.get(self.selected_net).cloned() {
+                        let default_idx = self
+                            .installed_drivers
+                            .iter()
+                            .position(|drv| drv.to_uppercase().contains("POS"))
+                            .unwrap_or(0);
+                        self.modal = ActiveModal::CreateNetPrinter {
+                            ip: d.ip.clone(),
+                            port: d.port,
+                            name_input: format!("POS-80-RED-{}", d.ip.split('.').next_back().unwrap_or("1")),
+                            driver_idx: default_idx,
+                            focus_driver: false,
+                        };
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -378,6 +597,10 @@ impl App {
             Tab::Setup => {
                 self.setup_step = (self.setup_step as isize + delta).clamp(0, 3) as usize;
             }
+            Tab::Network if !self.discovered_net.is_empty() => {
+                let len = self.discovered_net.len() as isize;
+                self.selected_net = (self.selected_net as isize + delta).clamp(0, len - 1) as usize;
+            }
             _ => {}
         }
     }
@@ -400,11 +623,13 @@ fn worker_loop(rx: Receiver<WorkerCmd>, tx: Sender<WorkerEvent>) {
                     let printers = printers::list_printers()?;
                     let ports = usb::list_ports()?;
                     let usb_devices = usb::list_usb_printer_devices()?;
+                    let installed_drivers = network::list_installed_drivers().unwrap_or_default();
                     let system = system::get_system_status();
                     Ok(Snapshot {
                         printers,
                         ports,
                         usb_devices,
+                        installed_drivers,
                         system,
                     })
                 })();
@@ -447,6 +672,27 @@ fn worker_loop(rx: Receiver<WorkerCmd>, tx: Sender<WorkerEvent>) {
             WorkerCmd::LaunchInstaller => {
                 let res = installer::launch_driver_installer().map(|m| vec![m]);
                 let _ = tx.send(WorkerEvent::ActionResult(res));
+            }
+            WorkerCmd::ScanLan => {
+                let _ = tx.send(WorkerEvent::LanScanned(network::scan_lan_printers(9100)));
+            }
+            WorkerCmd::TestNetTicket(ip, port) => {
+                let res = network::test_and_print_tcp_ticket(&ip, port).map(|m| vec![m]);
+                let _ = tx.send(WorkerEvent::ActionResult(res));
+            }
+            WorkerCmd::OpenWebUi(ip) => {
+                let res = network::open_printer_web_ui(&ip).map(|m| vec![m]);
+                let _ = tx.send(WorkerEvent::ActionResult(res));
+            }
+            WorkerCmd::MigratePrinterToIp(printer, ip, port) => {
+                let _ = tx.send(WorkerEvent::ActionResult(network::migrate_printer_to_ip(
+                    &printer, &ip, port,
+                )));
+            }
+            WorkerCmd::CreateNetPrinter(name, driver, ip, port) => {
+                let _ = tx.send(WorkerEvent::ActionResult(network::create_network_printer(
+                    &name, &driver, &ip, port,
+                )));
             }
         }
     }

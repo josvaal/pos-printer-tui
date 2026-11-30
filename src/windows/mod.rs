@@ -1,5 +1,6 @@
 pub mod escpos;
 pub mod installer;
+pub mod network;
 pub mod printers;
 pub mod system;
 pub mod usb;

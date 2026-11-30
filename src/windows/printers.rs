@@ -116,13 +116,26 @@ pub fn clear_print_queue(printer_name: &str) -> Result<String, String> {
 /// Auto-Fix completo para una ticketera POS:
 /// 1. Quita WorkOffline
 /// 2. Desactiva EnableBIDI
-/// 3. Desactiva suspensión selectiva USB y ahorro de energía en concentradores USB
+/// 3. Si usa puerto TCP/IP, desactiva SNMP; si usa USB, desactiva suspensión selectiva y ahorro en hubs
 pub fn auto_fix_printer(printer_name: &str) -> Result<Vec<String>, String> {
     let mut logs = Vec::new();
     logs.push(set_work_offline(printer_name, false)?);
     logs.push(set_bidi(printer_name, false)?);
-    let usb_logs = super::usb::apply_usb_power_fixes()?;
-    logs.extend(usb_logs);
+
+    let port_name = run_powershell(&format!(
+        "(Get-Printer -Name '{}' -ErrorAction SilentlyContinue).PortName",
+        ps_escape(printer_name)
+    ))
+    .unwrap_or_default();
+
+    if port_name.starts_with("IP_") || port_name.chars().filter(|&c| c == '.').count() == 3 {
+        if let Ok(msg) = super::network::disable_snmp_on_port(port_name.trim()) {
+            logs.push(msg);
+        }
+    } else {
+        let usb_logs = super::usb::apply_usb_power_fixes()?;
+        logs.extend(usb_logs);
+    }
     Ok(logs)
 }
 
