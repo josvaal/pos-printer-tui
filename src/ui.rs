@@ -139,6 +139,7 @@ fn render_printers_tab(f: &mut Frame, app: &App, area: Rect) {
             Line::from(""),
             Line::from(Span::styled("Acciones rápidas:", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
             Line::from("  [f] Auto-Fix completo (Online + Sin Bidi + USB)"),
+            Line::from("  [u] Volver a puerto USB activo (si estaba en Red)"),
             Line::from("  [p] Cambiar puerto (USB001 / USB002...)"),
             Line::from("  [o] Quitar modo Sin conexión"),
             Line::from("  [b] Desactivar compatibilidad bidireccional"),

@@ -74,6 +74,7 @@ pub enum WorkerCmd {
     OpenWebUi(String),
     MigratePrinterToIp(String, String, u16),
     CreateNetPrinter(String, String, String, u16),
+    SwitchToUsb(String),
 }
 
 pub enum WorkerEvent {
@@ -437,6 +438,12 @@ impl App {
                             self.modal = ActiveModal::SelectPort;
                         }
                     }
+                    KeyCode::Char('u') => {
+                        self.send_cmd(
+                            WorkerCmd::SwitchToUsb(p.name.clone()),
+                            &format!("Regresando '{}' a puerto USB activo...", p.name),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -693,6 +700,9 @@ fn worker_loop(rx: Receiver<WorkerCmd>, tx: Sender<WorkerEvent>) {
                 let _ = tx.send(WorkerEvent::ActionResult(network::create_network_printer(
                     &name, &driver, &ip, port,
                 )));
+            }
+            WorkerCmd::SwitchToUsb(name) => {
+                let _ = tx.send(WorkerEvent::ActionResult(printers::switch_to_active_usb(&name)));
             }
         }
     }

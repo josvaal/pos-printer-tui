@@ -139,6 +139,31 @@ pub fn auto_fix_printer(printer_name: &str) -> Result<Vec<String>, String> {
     Ok(logs)
 }
 
+/// Busca un puerto USB00x activo en Windows para regresar una impresora de red a USB.
+pub fn find_active_usb_printer_port() -> Option<String> {
+    let script = r#"
+        $ports = Get-PrinterPort | Where-Object { $_.Name -like 'USB*' } | Sort-Object Name
+        $active = $ports | Where-Object { $_.Description -and $_.Description -notlike '*Unknown*' } | Select-Object -First 1
+        if ($active) { $active.Name } elseif ($ports) { ($ports | Select-Object -First 1).Name }
+    "#;
+    run_powershell(script)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Cambia una impresora al puerto USB activo y aplica Auto-Fix completo.
+pub fn switch_to_active_usb(printer_name: &str) -> Result<Vec<String>, String> {
+    let usb_port = find_active_usb_printer_port()
+        .ok_or_else(|| "No se encontró ningún puerto USB00x activo en Windows.".to_string())?;
+    let mut logs = vec![set_printer_port(printer_name, &usb_port)?];
+    logs.push(set_work_offline(printer_name, false)?);
+    logs.push(set_bidi(printer_name, false)?);
+    let usb_logs = super::usb::apply_usb_power_fixes()?;
+    logs.extend(usb_logs);
+    Ok(logs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
