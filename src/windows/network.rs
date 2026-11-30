@@ -176,13 +176,12 @@ pub fn ensure_tcpip_port_no_snmp(ip: &str, port: u16) -> Result<String, String> 
     let ip_esc = ps_escape(ip.trim());
 
     let script = format!(
-        "$existing = Get-CimInstance Win32_TCPIPPrinterPort -Filter \"Name='{}'\" -ErrorAction SilentlyContinue; \
-         if ($existing) {{ \
-             Set-CimInstance -InputObject $existing -Property @{{ HostAddress='{}'; PortNumber={}; Protocol=1; SNMPEnabled=$false }} \
-         }} else {{ \
-             New-CimInstance -ClassName Win32_TCPIPPrinterPort -Property @{{ Name='{}'; HostAddress='{}'; PortNumber={}; Protocol=1; SNMPEnabled=$false }} | Out-Null \
-         }}",
-        p_esc, ip_esc, port, p_esc, ip_esc, port
+        "if (-not (Get-PrinterPort -Name '{}' -ErrorAction SilentlyContinue)) {{ \
+             Add-PrinterPort -Name '{}' -PrinterHostAddress '{}' -PortNumber {} \
+         }}; \
+         $p = Get-CimInstance Win32_TCPIPPrinterPort -Filter \"Name='{}'\" -ErrorAction SilentlyContinue; \
+         if ($p) {{ Set-CimInstance -InputObject $p -Property @{{ SNMPEnabled = $false }} }}",
+        p_esc, p_esc, ip_esc, port, p_esc
     );
     run_powershell(&script)?;
     Ok(port_name)
