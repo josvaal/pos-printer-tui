@@ -1,0 +1,24 @@
+[package]
+name = "pos-printer-tui"
+version = "0.1.0"
+edition = "2021"
+description = "TUI para diagnóstico, reparación y gestión de impresoras térmicas POS-80 en Windows x64"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Printing",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
