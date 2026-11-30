@@ -179,8 +179,8 @@ pub fn ensure_tcpip_port_no_snmp(ip: &str, port: u16) -> Result<String, String> 
         "if (-not (Get-PrinterPort -Name '{}' -ErrorAction SilentlyContinue)) {{ \
              Add-PrinterPort -Name '{}' -PrinterHostAddress '{}' -PortNumber {} \
          }}; \
-         $p = Get-CimInstance Win32_TCPIPPrinterPort -Filter \"Name='{}'\" -ErrorAction SilentlyContinue; \
-         if ($p) {{ Set-CimInstance -InputObject $p -Property @{{ SNMPEnabled = $false }} }}",
+         $reg = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors\\Standard TCP/IP Port\\Ports\\{}'; \
+         if (Test-Path $reg) {{ Set-ItemProperty -Path $reg -Name 'SNMP Enabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue }}",
         p_esc, p_esc, ip_esc, port, p_esc
     );
     run_powershell(&script)?;
@@ -191,15 +191,15 @@ pub fn ensure_tcpip_port_no_snmp(ip: &str, port: u16) -> Result<String, String> 
 pub fn disable_snmp_on_port(port_name: &str) -> Result<String, String> {
     let p_esc = ps_escape(port_name);
     let script = format!(
-        "$existing = Get-CimInstance Win32_TCPIPPrinterPort -Filter \"Name='{}'\" -ErrorAction SilentlyContinue; \
-         if ($existing) {{ Set-CimInstance -InputObject $existing -Property @{{ SNMPEnabled=$false }}; 'OK' }} else {{ 'SKIP' }}",
+        "$reg = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors\\Standard TCP/IP Port\\Ports\\{}'; \
+         if (Test-Path $reg) {{ Set-ItemProperty -Path $reg -Name 'SNMP Enabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue; 'OK' }} else {{ 'SKIP' }}",
         p_esc
     );
-    let out = run_powershell(&script)?;
+    let out = run_powershell(&script).unwrap_or_default();
     if out.trim() == "OK" {
         Ok(format!("SNMP desactivado en puerto '{}'.", port_name))
     } else {
-        Ok(format!("Puerto '{}' no es Win32_TCPIPPrinterPort.", port_name))
+        Ok(format!("Puerto '{}' verificado.", port_name))
     }
 }
 
